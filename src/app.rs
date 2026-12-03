@@ -24,6 +24,7 @@ use crate::vars;
 
 pub const RENAME_ID: &str = "oxide-rename-input";
 pub const TABS_ID: &str = "oxide-tabs";
+pub const BODY_KINDS_ID: &str = "oxide-body-kinds";
 /// Width of a tab plus the gap before the next one (used to turn a drag distance into a position).
 /// How many undo steps are kept per request.
 const HISTORY_LIMIT: usize = 100;
@@ -292,7 +293,8 @@ pub enum Message {
     PinTab(Id),
     CloseTab(Id),
     TabContext(Id),
-    TabsScrolled(mouse::ScrollDelta),
+    /// The mouse wheel over a sideways-only scrollable: `(its id, wheel delta)`.
+    ScrollSideways(&'static str, mouse::ScrollDelta),
 
     // Delete confirmation
     ConfirmDelete,
@@ -1445,16 +1447,16 @@ impl Oxide {
             Message::RenameSubmit => self.commit_rename(),
 
             // ── Tabs ──
-            Message::TabsScrolled(delta) => {
-                // The horizontal scrollable ignores the vertical wheel axis, so
-                // translate it: wheel down/up scrolls the tabs right/left.
+            Message::ScrollSideways(id, delta) => {
+                // A horizontal scrollable ignores the vertical wheel axis, so
+                // translate it: wheel down/up scrolls right/left.
                 let (x, y) = match delta {
                     mouse::ScrollDelta::Lines { x, y } => (x * 60.0, y * 60.0),
                     mouse::ScrollDelta::Pixels { x, y } => (x, y),
                 };
                 if x == 0.0 && y != 0.0 {
                     return operation::scroll_by(
-                        TABS_ID,
+                        id,
                         scrollable::AbsoluteOffset { x: -y, y: 0.0 },
                     );
                 }

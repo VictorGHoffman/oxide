@@ -17,6 +17,7 @@ use crate::http::{format_duration, format_size};
 use crate::model::*;
 use crate::suggest;
 use crate::theme;
+use crate::varpaint;
 use crate::vars;
 
 // ───────────────────────────── palette helpers ─────────────────────────────
@@ -1742,7 +1743,7 @@ impl Oxide {
                 container(space()).width(Fill).height(1).style(divider_style),
             ],
         )
-        .on_scroll(Message::TabsScrolled)
+        .on_scroll(|delta| Message::ScrollSideways(TABS_ID, delta))
         .into()
     }
 
@@ -1782,7 +1783,6 @@ impl Oxide {
             &req.url,
             15.0,
             9.0,
-            self.editor_width() - 112.0 - 90.0 - 32.0,
             |s| Message::Edit(Edit::Url(s)),
             Some(Message::Send),
         );
@@ -1969,7 +1969,20 @@ impl Oxide {
             }
         };
 
-        column![kinds, content].spacing(10).height(Fill).into()
+        // In a narrow editor (response docked on the right) the options scroll sideways
+        // instead of spilling over the response.
+        // The vertical wheel scrolls them too (see `Message::ScrollSideways`).
+        let kinds = mouse_area(
+            scrollable(container(kinds).padding(Padding::from([0, 0]).bottom(8.0)))
+                .id(BODY_KINDS_ID)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ))
+                .width(Fill),
+        )
+        .on_scroll(|delta| Message::ScrollSideways(BODY_KINDS_ID, delta));
+
+        column![kinds, content].spacing(2).height(Fill).into()
     }
 
     /// The "binary" body: one file sent as it is.
@@ -2029,39 +2042,14 @@ impl Oxide {
     }
 
     /// Approximate width of the request editor's content, in pixels.
-    pub fn editor_width(&self) -> f32 {
-        let sidebar = if self.sidebar_visible {
-            self.sidebar_width + GRAB
-        } else {
-            34.0 + GRAB
-        };
-        let dock = if self.response_right {
-            self.response_width + GRAB
-        } else {
-            0.0
-        };
-        (self.window_size.width - 16.0 - sidebar - dock - 24.0).max(200.0)
-    }
-
-    /// Approximate width of a field in the Auth tab (they sit next to a label).
-    fn auth_width(&self) -> f32 {
-        self.editor_width().min(640.0) - 110.0
-    }
-
     /// A one-line field that paints `{{variables}}` (orange when defined, red when not)
-    /// and shows their values when hovered.
-    ///
-    /// iced cannot colour part of a text input, so the coloured text is drawn *under* an
-    /// input whose own text is transparent. That only lines up while the text is not
-    /// scrolled, so when it might not fit in `width` pixels the plain field is used.
-    #[allow(clippy::too_many_arguments)]
+    /// and shows their values when hovered. The colouring is done by [`varpaint`].
     fn var_input<'a>(
         &'a self,
         placeholder: &str,
         value: &str,
         size: f32,
         padding: f32,
-        width: f32,
         on_input: impl Fn(String) -> Message + 'a,
         on_submit: Option<Message>,
     ) -> Element<'a, Message> {
@@ -2070,7 +2058,7 @@ impl Oxide {
         } else {
             InputLook::Blend
         };
-        self.var_input_with(look, placeholder, value, size, padding, width, on_input, on_submit)
+        self.var_input_with(look, placeholder, value, size, padding, on_input, on_submit)
     }
 
     /// Same as [`Self::var_input`] but with the default field look (auth tab).
@@ -2080,11 +2068,10 @@ impl Oxide {
         value: &str,
         size: f32,
         padding: f32,
-        width: f32,
         on_input: impl Fn(String) -> Message + 'a,
         on_submit: Option<Message>,
     ) -> Element<'a, Message> {
-        self.var_input_with(InputLook::Classic, placeholder, value, size, padding, width, on_input, on_submit)
+        self.var_input_with(InputLook::Classic, placeholder, value, size, padding, on_input, on_submit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2095,7 +2082,6 @@ impl Oxide {
         value: &str,
         size: f32,
         padding: f32,
-        width: f32,
         on_input: impl Fn(String) -> Message + 'a,
         on_submit: Option<Message>,
     ) -> Element<'a, Message> {
@@ -2111,18 +2097,17 @@ impl Oxide {
         let has_variables = pieces
             .iter()
             .any(|p| matches!(p, vars::Piece::Variable { .. }));
-        let fits = value.chars().count() as f32 * size * 0.62 < width - 2.0 * padding - 8.0;
-        let coloured = has_variables && fits && self.active.is_some();
-
         let palette = self.theme().palette();
-        let mut spans: Vec<iced::widget::text::Span<'a, (), Font>> = Vec::new();
+        let mut painted: Vec<varpaint::Piece> = Vec::new();
         let mut tips: Vec<Element<'a, Message>> = Vec::new();
 
-        if let (true, Some(request)) = (coloured, self.active) {
+        if let (true, Some(request)) = (has_variables, self.active) {
             let mut seen: Vec<&str> = Vec::new();
+            // Where each piece starts, counted in graphemes like the input counts them.
+            let mut at = 0;
             for piece in &pieces {
                 match piece {
-                    vars::Piece::Text(plain) => spans.push(span(plain.to_string())),
+                    vars::Piece::Text(plain) => at += varpaint::grapheme_len(plain),
                     vars::Piece::Variable { raw, name } => {
                         let found = self.lookup_variable_in_scope(request, name);
                         let color = if found.is_some() {
@@ -2130,7 +2115,12 @@ impl Oxide {
                         } else {
                             palette.danger
                         };
-                        spans.push(span(raw.to_string()).color(color));
+                        let len = varpaint::grapheme_len(raw);
+                        painted.push(varpaint::Piece {
+                            range: at..at + len,
+                            color,
+                        });
+                        at += len;
 
                         if !seen.contains(name) {
                             seen.push(name);
@@ -2152,31 +2142,8 @@ impl Oxide {
             }
         }
 
-        // The widget tree keeps the same shape whether or not there is anything to colour,
-        // otherwise the input would lose the keyboard the moment a `{{variable}}` is closed.
-        let underlay = container(rich_text(spans).size(size))
-            .padding(padding)
-            .width(Fill)
-            .style(move |theme: &Theme| {
-                let base = match look {
-                    InputLook::Url => url_style(theme, text_input::Status::Active).background,
-                    InputLook::Classic => {
-                        classic_input_style(theme, text_input::Status::Active).background
-                    }
-                    InputLook::Blend | InputLook::Bare => Background::Color(Color::TRANSPARENT),
-                };
-                container::Style {
-                    background: coloured.then_some(base),
-                    border: Border {
-                        radius: RADIUS_MD.into(),
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                }
-            });
-
         let input = input.style(move |theme: &Theme, status| {
-            let mut style = match look {
+            match look {
                 InputLook::Url => url_style(theme, status),
                 InputLook::Classic => classic_input_style(theme, status),
                 InputLook::Blend => input_style(theme, status),
@@ -2187,12 +2154,7 @@ impl Oxide {
                     style.border.width = 0.0;
                     style
                 }
-            };
-            if coloured {
-                style.background = Background::Color(Color::TRANSPARENT);
-                style.value = Color::TRANSPARENT;
             }
-            style
         });
 
         let hint: Element<'a, Message> = if tips.is_empty() {
@@ -2204,7 +2166,11 @@ impl Oxide {
                 .into()
         };
         let field = tooltip(
-            stack![underlay, input],
+            // The input draws itself as usual and the `{{variables}}` are repainted on top,
+            // following its sideways scroll (see `varpaint`). It is wrapped even with nothing
+            // to colour, so the widget tree keeps its shape and the input keeps the keyboard
+            // the moment a `{{variable}}` is closed.
+            varpaint::paint(input, value, size, painted),
             hint,
             tooltip::Position::FollowCursor,
         )
@@ -2809,7 +2775,6 @@ impl Oxide {
                     &req.bearer_token,
                     16.0,
                     6.0,
-                    self.auth_width(),
                     |s| Message::Edit(Edit::BearerToken(s)),
                     None,
                 ),
@@ -2822,7 +2787,6 @@ impl Oxide {
                         &req.basic_user,
                         16.0,
                         6.0,
-                        self.auth_width(),
                         |s| Message::Edit(Edit::BasicUser(s)),
                         None,
                     ),
@@ -2847,7 +2811,6 @@ impl Oxide {
                         &req.api_key_name,
                         16.0,
                         6.0,
-                        self.auth_width(),
                         |s| Message::Edit(Edit::ApiKeyName(s)),
                         None,
                     ),
@@ -2859,7 +2822,6 @@ impl Oxide {
                         &req.api_key_value,
                         16.0,
                         6.0,
-                        self.auth_width(),
                         |s| Message::Edit(Edit::ApiKeyValue(s)),
                         None,
                     ),
@@ -2889,11 +2851,10 @@ impl Oxide {
     }
 
     fn oauth_fields<'a>(&'a self, req: &'a Request, rt: &'a Runtime) -> Element<'a, Message> {
-        let width = self.auth_width();
         let field = |label: &'static str, value: &'a str, edit: fn(String) -> Edit| {
             labeled(
                 label,
-                self.var_input_classic(label, value, 16.0, 6.0, width, move |s| Message::Edit(edit(s)), None),
+                self.var_input_classic(label, value, 16.0, 6.0, move |s| Message::Edit(edit(s)), None),
             )
         };
 
@@ -3626,9 +3587,6 @@ fn kv_table<'a>(
     ]
     .spacing(8);
 
-    // Approximate width of one text cell (used to decide whether the variable colours fit).
-    let cell_width = app.map_or(0.0, |a| ((a.editor_width() - 120.0) / 2.0).max(0.0));
-
     let body = rows.iter().enumerate().map(|(i, kv)| {
         let is_last = i + 1 == rows.len();
 
@@ -3658,7 +3616,6 @@ fn kv_table<'a>(
                 &kv.key,
                 13.0,
                 6.0,
-                cell_width,
                 move |s| Message::Edit(Edit::KvKey(list, i, s)),
                 None,
             ),
@@ -3675,7 +3632,6 @@ fn kv_table<'a>(
                 &kv.value,
                 13.0,
                 6.0,
-                cell_width,
                 move |s| Message::Edit(Edit::KvValue(list, i, s)),
                 None,
             ),

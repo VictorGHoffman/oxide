@@ -17,6 +17,7 @@ mod settings;
 mod storage;
 mod suggest;
 mod theme;
+mod varpaint;
 mod vars;
 mod view;
 
