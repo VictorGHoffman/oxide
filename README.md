@@ -34,7 +34,10 @@ Use it to build, send and inspect HTTP requests, organise them into collections,
 - Rename, duplicate and delete from the right-click menu or with keyboard shortcuts.
 - Folders and collections have their own icons in the tree. Show the data file's folder from the right-click menu.
 - Import and export **Postman Collection v2.1**, including binary bodies and OAuth 2.0 settings.
-- Import **Apidog** request files (`.http.yaml`): pick the files with **Import Collection**, or a whole folder with **Import Apidog Folder** (sub-folders become folders).
+- Import **Insomnia** exports: v4 (`.json` / `.yaml`) and the v5 `.yaml` files of Insomnia 10+. Each workspace becomes a collection and its environment becomes the collection's variables (`{{ _.name }}` becomes `{{name}}`).
+- Import **Bruno** collections: the collection folder (with **Import Folder**), loose `.bru` files, or the `.json` of Bruno's *Export collection*. The first environment becomes the collection's variables.
+- Import **Apidog** request files (`.http.yaml`): pick the files with **Import Collection**, or a whole folder with **Import Folder** (sub-folders become folders).
+- **Import Collection** (Ctrl+O) recognizes the format of each file by itself. Scripts, tests, GraphQL and file uploads are skipped, and the status bar lists what was left out.
 
 ### Backup
 - **Settings → Data & backup** exports every collection, with its variables, and the global variables to a single `.json` file.

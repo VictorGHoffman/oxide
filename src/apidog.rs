@@ -29,9 +29,15 @@ pub fn is_apidog_file(name: &str) -> bool {
 }
 
 /// Reads `path` and its sub-folders, keeping only the YAML files.
-/// Hidden entries are skipped; folders without any request file are dropped.
 pub fn read_dir(path: &Path) -> Result<Dir, String> {
-    fn walk(path: &Path, depth: usize) -> Result<Option<Dir>, String> {
+    read_tree(path, is_apidog_file)?
+        .ok_or_else(|| "the folder has no Apidog request files (.yaml).".into())
+}
+
+/// Reads `path` and its sub-folders, keeping the files whose name passes `keep`.
+/// Hidden entries are skipped; folders without any kept file are dropped.
+pub(crate) fn read_tree(path: &Path, keep: fn(&str) -> bool) -> Result<Option<Dir>, String> {
+    fn walk(path: &Path, depth: usize, keep: fn(&str) -> bool) -> Result<Option<Dir>, String> {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -53,11 +59,11 @@ pub fn read_dir(path: &Path) -> Result<Dir, String> {
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
                 if depth < 32 {
-                    if let Some(sub) = walk(&entry.path(), depth + 1)? {
+                    if let Some(sub) = walk(&entry.path(), depth + 1, keep)? {
                         dir.dirs.push(sub);
                     }
                 }
-            } else if is_apidog_file(&file_name) {
+            } else if keep(&file_name) {
                 let bytes = std::fs::read(entry.path())
                     .map_err(|e| format!("could not read {file_name} ({e})."))?;
                 let text = String::from_utf8(bytes)
@@ -69,7 +75,7 @@ pub fn read_dir(path: &Path) -> Result<Dir, String> {
         Ok((!dir.files.is_empty() || !dir.dirs.is_empty()).then_some(dir))
     }
 
-    walk(path, 0)?.ok_or_else(|| "the folder has no Apidog request files (.yaml).".into())
+    walk(path, 0, keep)
 }
 
 // ───────────────────────────── import ─────────────────────────────
@@ -115,7 +121,7 @@ pub fn import(tree: &mut Tree, dir: &Dir) -> Result<Summary, String> {
     })
 }
 
-enum Entry {
+pub(crate) enum Entry {
     Folder(String, Vec<Entry>),
     Request(String, Request),
 }
@@ -141,7 +147,7 @@ fn parse_dir(dir: &Dir, counter: &mut Counter) -> Vec<Entry> {
     out
 }
 
-fn add_to_tree(tree: &mut Tree, parent: Id, entries: Vec<Entry>, counter: &mut Counter) {
+pub(crate) fn add_to_tree(tree: &mut Tree, parent: Id, entries: Vec<Entry>, counter: &mut Counter) {
     for entry in entries {
         match entry {
             Entry::Folder(name, children) => {
@@ -289,7 +295,7 @@ fn parse_request(value: &Value, counter: &mut Counter) -> Request {
 }
 
 /// Replaces `{name}` (but not `{{name}}` variables) in `url`.
-fn fill_path_param(url: &str, name: &str, value: &str) -> String {
+pub(crate) fn fill_path_param(url: &str, name: &str, value: &str) -> String {
     let pattern = format!("{{{name}}}");
     let mut out = String::with_capacity(url.len());
     let mut rest = url;

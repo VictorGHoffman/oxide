@@ -7,11 +7,13 @@ use iced::widget::{operation, scrollable, text_editor};
 use iced::{event, keyboard, mouse, window, Event, Point, Size, Subscription, Task, Theme};
 
 use crate::apidog;
+use crate::bruno;
 use crate::backup;
 use crate::certs::{self, CertKind, ClientCert};
 use crate::curl;
 use crate::htmlview;
 use crate::http;
+use crate::insomnia;
 use crate::jsontree;
 use crate::media;
 use crate::model::*;
@@ -134,7 +136,7 @@ pub enum MenuAction {
     CloseOthers,
     CloseAll,
     ImportCollection,
-    ImportApidogFolder,
+    ImportFolder,
     ExportCollection,
     EditVariables,
     ShowInFolder,
@@ -174,7 +176,6 @@ pub enum Shortcut {
     Redo,
     Send,
     ImportCollection,
-    ImportApidogFolder,
     Palette,
     Settings,
     Up,
@@ -355,6 +356,8 @@ pub enum Message {
     CopyCurl,
     ResponseAction(text_editor::Action),
     CopyBody,
+    /// Put the whole response (up to [`RESPONSE_FULL_LIMIT`]) in the editor.
+    ShowWholeResponse,
 }
 
 // ───────────────────────────── State ─────────────────────────────
@@ -477,6 +480,13 @@ pub struct Runtime {
     pub response_tab: ResponseTab,
     pub body_view: BodyView,
     pub response_editor: text_editor::Content,
+    /// The response is too long for the editor: it shows only the start of it.
+    pub response_cut: bool,
+    /// How much of the response the editor takes: [`RESPONSE_VIEW_LIMIT`], or
+    /// [`RESPONSE_FULL_LIMIT`] after "Show all".
+    pub response_limit: usize,
+    /// The shown text has lines too long to colour quickly (minified HTML, JS, ...).
+    pub response_plain: bool,
     pub script_editor: text_editor::Content,
     /// What the post-response script did the last time it ran: `(is_error, text)`.
     pub script_output: Vec<(bool, String)>,
@@ -502,6 +512,14 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Puts the start of `text` (at most `response_limit` bytes) in the response editor.
+    fn set_response_text(&mut self, text: &str) {
+        let (shown, cut) = response_view_text(text, self.response_limit);
+        self.response_editor = text_editor::Content::with_text(shown);
+        self.response_cut = cut;
+        self.response_plain = shown.split('\n').any(|line| line.len() > HIGHLIGHT_LINE_LIMIT);
+    }
+
     fn new(body_text: &str, script: &str) -> Self {
         Self {
             section: Section::Params,
@@ -512,6 +530,9 @@ impl Runtime {
             response_tab: ResponseTab::Body,
             body_view: BodyView::Pretty,
             response_editor: text_editor::Content::new(),
+            response_cut: false,
+            response_limit: RESPONSE_VIEW_LIMIT,
+            response_plain: false,
             script_editor: text_editor::Content::with_text(script),
             script_output: Vec::new(),
             undo: Vec::new(),
@@ -550,6 +571,33 @@ pub enum UpdateState {
 
 /// How often to look for a new version while Oxide stays open.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Most of a response the editor shows at first. Laying out text blocks the whole
+/// window (about 1.7 ms per KB, measured), so a longer body shows only its start
+/// until "Show all" is pressed; Copy, Save and the Tree view still have all of it.
+pub const RESPONSE_VIEW_LIMIT: usize = 64 * 1024;
+/// Most of a response "Show all" puts in the editor (about 2 s of layout).
+pub const RESPONSE_FULL_LIMIT: usize = 1024 * 1024;
+
+/// A response with a line longer than this (minified HTML, JS, CSS, ...) is shown
+/// without colours: highlighting such a line takes tens of milliseconds and freezes
+/// the window.
+const HIGHLIGHT_LINE_LIMIT: usize = 2_000;
+
+/// The start of `text` that fits in `limit` bytes, cut after a line when there
+/// is one, and whether anything was left out.
+fn response_view_text(text: &str, limit: usize) -> (&str, bool) {
+    if text.len() <= limit {
+        return (text, false);
+    }
+    let mut cut = limit;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let head = &text[..cut];
+    let head = head.rfind('\n').map_or(head, |i| &head[..i]);
+    (head, true)
+}
 
 /// How long a status bar message stays before it goes away.
 const NOTICE_DURATION: Duration = Duration::from_secs(5);
@@ -1187,10 +1235,10 @@ impl Oxide {
                 self.notice = None;
                 return Task::perform(pick_collections(), Message::ImportPicked);
             }
-            MenuAction::ImportApidogFolder => {
+            MenuAction::ImportFolder => {
                 self.commit_rename();
                 self.notice = None;
-                return Task::perform(pick_apidog_folder(), Message::ImportPicked);
+                return Task::perform(pick_folder(), Message::ImportPicked);
             }
             MenuAction::EditVariables => {
                 if let Some(id) = node_target {
@@ -1518,16 +1566,12 @@ impl Oxide {
                     let mut imported = Vec::new();
                     let mut failures = Vec::new();
                     for source in &files {
-                        let (name, result) = match source {
-                            ImportSource::Postman(name, content) => {
-                                (name, postman::import(&mut self.tree, content))
-                            }
-                            ImportSource::Apidog(dir) => {
-                                (&dir.name, apidog::import(&mut self.tree, dir))
-                            }
+                        let name = match source {
+                            ImportSource::File(name, _) => name,
+                            ImportSource::Apidog(dir) | ImportSource::Bruno(dir) => &dir.name,
                         };
-                        match result {
-                            Ok(summary) => imported.push(summary),
+                        match import_source(&mut self.tree, source) {
+                            Ok(summaries) => imported.extend(summaries),
                             Err(e) => failures.push(format!("{name}: {e}")),
                         }
                     }
@@ -1883,8 +1927,8 @@ impl Oxide {
                         match result {
                             Ok(resp) => {
                                 rt.body_view = BodyView::Pretty;
-                                rt.response_editor =
-                                    text_editor::Content::with_text(&resp.body_pretty);
+                                rt.response_limit = RESPONSE_VIEW_LIMIT;
+                                rt.set_response_text(&resp.body_pretty);
                                 rt.json = if resp.is_binary {
                                     None
                                 } else {
@@ -1968,8 +2012,20 @@ impl Oxide {
                             BodyView::Tree | BodyView::Preview => None,
                         };
                         if let Some(text) = text {
-                            rt.response_editor = text_editor::Content::with_text(text);
+                            rt.set_response_text(&text.clone());
                         }
+                    }
+                }
+            }
+            Message::ShowWholeResponse => {
+                if let Some(rt) = self.active.and_then(|id| self.runtime.get_mut(&id)) {
+                    if let ResponseState::Done(resp) = &rt.state {
+                        let text = match rt.body_view {
+                            BodyView::Raw => resp.body_raw.clone(),
+                            _ => resp.body_pretty.clone(),
+                        };
+                        rt.response_limit = RESPONSE_FULL_LIMIT;
+                        rt.set_response_text(&text);
                     }
                 }
             }
@@ -2275,7 +2331,6 @@ impl Oxide {
             Shortcut::FocusPrevious => operation::focus_previous(),
             Shortcut::Send => self.send_active(),
             Shortcut::ImportCollection => self.perform(MenuAction::ImportCollection, None),
-            Shortcut::ImportApidogFolder => self.perform(MenuAction::ImportApidogFolder, None),
             Shortcut::Palette => self.update(Message::OpenPalette),
             Shortcut::Settings => self.update(Message::OpenSettings(SettingsTab::Appearance)),
             Shortcut::Up | Shortcut::Down => Task::none(),
@@ -2371,8 +2426,8 @@ impl Oxide {
             command("New Request", "", Some("Ctrl+N"), Message::MenuAction(MenuAction::NewRequest)),
             command("New Folder", "", Some("Ctrl+Shift+N"), Message::MenuAction(MenuAction::NewFolder)),
             command("New Collection", "", None, Message::MenuAction(MenuAction::NewCollection)),
-            command("Import Collection", "Postman v2.1 or Apidog .yaml files", Some("Ctrl+O"), Message::MenuAction(MenuAction::ImportCollection)),
-            command("Import Apidog Folder", "Apidog folder", Some("Ctrl+Shift+O"),Message::MenuAction(MenuAction::ImportApidogFolder)),
+            command("Import Collection", "Postman, Insomnia, Bruno or Apidog files", Some("Ctrl+O"), Message::MenuAction(MenuAction::ImportCollection)),
+            command("Import Folder", "A Bruno collection or a folder of Apidog files", None, Message::MenuAction(MenuAction::ImportFolder)),
             command("Export Collection", "", None, Message::MenuAction(MenuAction::ExportCollection)),
             command("Settings", "Theme, requests, certificates, shortcuts", Some("Ctrl+,"), Message::OpenSettings(SettingsTab::Appearance)),
             command("Backup: export or restore everything", "", None, Message::OpenSettings(SettingsTab::Data)),
@@ -3259,7 +3314,6 @@ fn shortcut_for(
         ('b', false) => Some(Shortcut::ToggleSidebar),
         ('f', false) => Some(Shortcut::FocusSearch),
         ('o', false) => Some(Shortcut::ImportCollection),
-        ('o', true) => Some(Shortcut::ImportApidogFolder),
         ('k', false) => Some(Shortcut::Palette),
         (',', false) => Some(Shortcut::Settings),
         (c @ '1'..='9', false) => Some(Shortcut::GoToTab(c as usize - '1' as usize)),
@@ -3300,21 +3354,50 @@ fn collapse_all(nodes: &mut [Node]) {
 /// Something picked to import.
 #[derive(Debug, Clone)]
 pub enum ImportSource {
-    /// `(file name, file contents)` of a Postman collection.
-    Postman(String, String),
+    /// `(file name, file contents)` of a Postman, Insomnia or Bruno (JSON) export.
+    File(String, String),
     /// Apidog request files, as one collection.
     Apidog(apidog::Dir),
+    /// A Bruno collection folder, or loose `.bru` files, as one collection.
+    Bruno(apidog::Dir),
 }
 
-/// Lets the user pick Postman collections and/or Apidog request files and
-/// reads them. The Apidog files picked together become one collection, named
-/// after the folder they are in.
+/// Imports one picked source; Insomnia exports may hold several collections.
+fn import_source(tree: &mut Tree, source: &ImportSource) -> Result<Vec<postman::Summary>, String> {
+    match source {
+        ImportSource::File(_, content) => {
+            if insomnia::detect(content) {
+                insomnia::import(tree, content)
+            } else if bruno::detect_json(content) {
+                bruno::import_json(tree, content).map(|s| vec![s])
+            } else {
+                postman::import(tree, content).map(|s| vec![s])
+            }
+        }
+        ImportSource::Apidog(dir) => apidog::import(tree, dir).map(|s| vec![s]),
+        ImportSource::Bruno(dir) => bruno::import_dir(tree, dir).map(|s| vec![s]),
+    }
+}
+
+/// The name of the folder `file` is in.
+fn parent_name(file: &rfd::FileHandle) -> String {
+    file.path()
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Lets the user pick collection files and reads them. Postman, Insomnia and
+/// Bruno exports are imported one by one; Apidog request files and Bruno
+/// `.bru` files picked together become one collection, named after their folder.
 async fn pick_collections() -> Result<Vec<ImportSource>, String> {
     let Some(files) = rfd::AsyncFileDialog::new()
         .set_title("Import collection")
-        .add_filter("Postman collection or Apidog request", &["json", "yaml", "yml"])
-        .add_filter("Postman collection", &["json"])
-        .add_filter("Apidog request", &["yaml", "yml"])
+        .add_filter("All supported files", &["json", "yaml", "yml", "bru"])
+        .add_filter("Postman, Insomnia or Bruno export", &["json"])
+        .add_filter("Insomnia export or Apidog request", &["yaml", "yml"])
+        .add_filter("Bruno request", &["bru"])
         .pick_files()
         .await
     else {
@@ -3323,43 +3406,55 @@ async fn pick_collections() -> Result<Vec<ImportSource>, String> {
 
     let mut out = Vec::new();
     let mut apidog_files = apidog::Dir::default();
+    let mut bruno_files = apidog::Dir::default();
     for file in files {
         let bytes = file.read().await;
         let name = file.file_name();
         let text =
             String::from_utf8(bytes).map_err(|_| format!("{name} is not a UTF-8 text file."))?;
         let text = text.trim_start_matches('\u{feff}').to_string();
-        if apidog::is_apidog_file(&name) {
-            if apidog_files.name.is_empty() {
-                apidog_files.name = file
-                    .path()
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-            }
-            apidog_files.files.push((name, text));
+        let group = if bruno::is_bruno_file(&name) && !name.eq_ignore_ascii_case("bruno.json") {
+            Some(&mut bruno_files)
+        } else if apidog::is_apidog_file(&name) && !insomnia::detect(&text) {
+            Some(&mut apidog_files)
         } else {
-            out.push(ImportSource::Postman(name, text));
+            None
+        };
+        match group {
+            Some(dir) => {
+                if dir.name.is_empty() {
+                    dir.name = parent_name(&file);
+                }
+                dir.files.push((name, text));
+            }
+            None => out.push(ImportSource::File(name, text)),
         }
     }
     if !apidog_files.files.is_empty() {
         out.push(ImportSource::Apidog(apidog_files));
     }
+    if !bruno_files.files.is_empty() {
+        out.push(ImportSource::Bruno(bruno_files));
+    }
     Ok(out)
 }
 
-/// Lets the user pick a folder of Apidog request files; sub-folders become folders.
-async fn pick_apidog_folder() -> Result<Vec<ImportSource>, String> {
+/// Lets the user pick a Bruno collection folder or a folder of Apidog request
+/// files; sub-folders become folders.
+async fn pick_folder() -> Result<Vec<ImportSource>, String> {
     let Some(folder) = rfd::AsyncFileDialog::new()
-        .set_title("Import Apidog folder")
+        .set_title("Import folder")
         .pick_folder()
         .await
     else {
         return Ok(Vec::new());
     };
     let path = folder.path().to_path_buf();
-    let dir = apidog::read_dir(&path)?;
+    if bruno::is_bruno_folder(&path) {
+        return Ok(vec![ImportSource::Bruno(bruno::read_dir(&path)?)]);
+    }
+    let dir = apidog::read_dir(&path)
+        .map_err(|_| "the folder is not a Bruno collection and has no Apidog request files (.yaml).".to_string())?;
     Ok(vec![ImportSource::Apidog(dir)])
 }
 

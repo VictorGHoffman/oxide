@@ -419,6 +419,23 @@ fn parse_request(value: &Value, inherited_auth: Option<&Value>, counter: &mut Co
     req
 }
 
+/// `"post"` → `Method::Post`; methods Oxide does not have become GET, with a warning.
+pub(crate) fn parse_method(method: &str, counter: &mut Counter) -> Method {
+    match method.trim().to_ascii_uppercase().as_str() {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "PATCH" => Method::Patch,
+        "DELETE" => Method::Delete,
+        "OPTIONS" => Method::Options,
+        "HEAD" => Method::Head,
+        other => {
+            counter.warn(&format!("method {other} is not supported (imported as GET)"));
+            Method::Get
+        }
+    }
+}
+
 pub(crate) fn set_url_from_string(req: &mut Request, raw: &str) {
     let (base, query) = split_query(raw);
     req.url = base.to_string();

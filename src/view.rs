@@ -513,8 +513,9 @@ fn tab_indents(
 const HIGHLIGHT_LIMIT: usize = 400_000;
 
 /// Which syntax to colour a response with, from its content type or, failing that, its shape.
-fn response_syntax(resp: &crate::http::Response) -> &'static str {
-    if resp.body_raw.len() > HIGHLIGHT_LIMIT {
+/// `plain`: the text in the editor has lines too long to colour (see `Runtime::response_plain`).
+fn response_syntax(resp: &crate::http::Response, plain: bool) -> &'static str {
+    if plain || resp.body_raw.len() > HIGHLIGHT_LIMIT {
         return "txt";
     }
     let kind = resp
@@ -942,7 +943,7 @@ impl Oxide {
             text("Collections").size(13).font(SEMIBOLD),
             space().width(Fill),
             tool_button(ic::IMPORT, "Import files", Message::MenuAction(MenuAction::ImportCollection), tooltip::Position::Bottom),
-            tool_button(ic::FOLDER_OPEN, "Import folder", Message::MenuAction(MenuAction::ImportApidogFolder), tooltip::Position::Bottom),
+            tool_button(ic::FOLDER_OPEN, "Import folder", Message::MenuAction(MenuAction::ImportFolder), tooltip::Position::Bottom),
             button(container(plus_icon()).center(Fill))
                 .width(28)
                 .height(26)
@@ -1370,9 +1371,9 @@ impl Oxide {
                     false,
                 ),
                 Item(
-                    "Import Apidog Folder…",
-                    Some("Ctrl+Shift+O"),
-                    MenuAction::ImportApidogFolder,
+                    "Import Folder…",
+                    None,
+                    MenuAction::ImportFolder,
                     true,
                     false,
                 ),
@@ -1410,9 +1411,9 @@ impl Oxide {
                     false,
                 ),
                 Item(
-                    "Import Apidog Folder…",
-                    Some("Ctrl+Shift+O"),
-                    MenuAction::ImportApidogFolder,
+                    "Import Folder…",
+                    None,
+                    MenuAction::ImportFolder,
                     true,
                     false,
                 ),
@@ -3153,15 +3154,46 @@ impl Oxide {
                 } else if rt.body_view == BodyView::Preview && rt.html.is_some() {
                     self.html_preview(rt)
                 } else {
-                    text_editor(&rt.response_editor)
-                        .highlight(response_syntax(resp), self.highlight_theme())
+                    let editor = text_editor(&rt.response_editor)
+                        .highlight(response_syntax(resp, rt.response_plain), self.highlight_theme())
                         .style(editor_style)
                         .on_action(Message::ResponseAction)
                         .font(Font::MONOSPACE)
                         .size(13)
                         .padding(10)
-                        .height(Fill)
-                        .into()
+                        .height(Fill);
+                    if rt.response_cut {
+                        let total = resp.size.max(resp.body_raw.len());
+                        let tree = if rt.json.is_some() { ", Save or the Tree view" } else { " or Save" };
+                        let note = text(format!(
+                            "Showing the first {} of {}. Copy{tree} gives all of it.",
+                            format_size(rt.response_limit),
+                            format_size(total),
+                        ))
+                        .size(12)
+                        .style(muted)
+                        .wrapping(text::Wrapping::None);
+                        let mut bar = row![container(note).clip(true).width(Fill)]
+                            .spacing(8)
+                            .align_y(iced::Center);
+                        // Laying out more text freezes the window for a moment, so only on request.
+                        if rt.response_limit < RESPONSE_FULL_LIMIT {
+                            let label = if total <= RESPONSE_FULL_LIMIT {
+                                "Show all".to_string()
+                            } else {
+                                format!("Show first {}", format_size(RESPONSE_FULL_LIMIT))
+                            };
+                            bar = bar.push(
+                                button(text(label).size(12).font(SEMIBOLD))
+                                    .padding(Padding::from([2, 8]))
+                                    .style(icon_button_style)
+                                    .on_press(Message::ShowWholeResponse),
+                            );
+                        }
+                        column![bar, editor].spacing(6).into()
+                    } else {
+                        editor.into()
+                    }
                 }
             }
             ResponseTab::Headers => {
@@ -3731,7 +3763,6 @@ fn shortcuts_panel<'a>() -> Element<'a, Message> {
                 ("Ctrl+K  /  F1", "Command palette"),
                 ("Ctrl+,", "Settings"),
                 ("Ctrl+O", "Import collection"),
-                ("Ctrl+Shift+O", "Import Apidog folder"),
                 ("Ctrl+B", "Show / hide the sidebar"),
                 ("Ctrl+F", "Search requests"),
                 ("Esc", "Close a window, cancel a drag"),

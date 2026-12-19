@@ -3,11 +3,13 @@
 mod apidog;
 mod app;
 mod backup;
+mod bruno;
 mod certs;
 mod curl;
 mod highlight;
 mod htmlview;
 mod http;
+mod insomnia;
 mod jsontree;
 mod media;
 mod model;
