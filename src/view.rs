@@ -874,9 +874,52 @@ impl Oxide {
             None => space().width(Fill).into(),
         };
 
+        let update: Option<Element<'_, Message>> = match &self.update {
+            UpdateState::None => None,
+            UpdateState::Available(release) => {
+                let label = text(format!("Update to v{}", release.version))
+                    .size(11)
+                    .color(green)
+                    .font(SEMIBOLD);
+                Some(match release.download {
+                    Some(_) => button(label)
+                        .padding(Padding::from([1, 6]))
+                        .style(icon_button_style)
+                        .on_press(Message::InstallUpdate)
+                        .into(),
+                    // Nothing to install from here (development build or no file for this system).
+                    None => tooltip(
+                        text(format!("v{} available", release.version)).size(11).color(green),
+                        container(text("Download it from the GitHub releases page.").size(12))
+                            .padding(Padding::from([4, 8]))
+                            .style(card_style),
+                        tooltip::Position::Top,
+                    )
+                    .gap(4)
+                    .into(),
+                })
+            }
+            UpdateState::Installing(version) => {
+                Some(text(format!("Downloading v{version}…")).size(11).style(muted).into())
+            }
+            UpdateState::Installed(version) => Some(
+                button(
+                    text(format!("Restart to use v{version}"))
+                        .size(11)
+                        .color(green)
+                        .font(SEMIBOLD),
+                )
+                .padding(Padding::from([1, 6]))
+                .style(icon_button_style)
+                .on_press(Message::RestartForUpdate)
+                .into(),
+            ),
+        };
+
         container(
             row![
                 left,
+                row(update),
                 text(concat!("v", env!("CARGO_PKG_VERSION")))
                     .size(11)
                     .style(muted),

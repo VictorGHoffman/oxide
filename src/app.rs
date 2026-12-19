@@ -20,6 +20,7 @@ use crate::postman;
 use crate::settings::{self, Settings};
 use crate::storage;
 use crate::theme;
+use crate::updater;
 use crate::vars;
 
 pub const RENAME_ID: &str = "oxide-rename-input";
@@ -277,6 +278,13 @@ pub enum Message {
     /// The clock that hides the status bar message once it is old enough.
     NoticeTick,
 
+    // Updates
+    CheckForUpdate,
+    UpdateChecked(Result<Option<updater::Release>, String>),
+    InstallUpdate,
+    UpdateInstalled(Result<(), String>),
+    RestartForUpdate,
+
     // Sidebar
     SelectNode(Id),
     OpenPinned(Id),
@@ -527,6 +535,22 @@ pub struct Notice {
     pub error: bool,
 }
 
+/// Where the self-update stands.
+#[derive(Debug, Clone, Default)]
+pub enum UpdateState {
+    #[default]
+    None,
+    /// A newer version is out.
+    Available(updater::Release),
+    /// Downloading and installing this version.
+    Installing(String),
+    /// This version is on disk; it starts after a restart.
+    Installed(String),
+}
+
+/// How often to look for a new version while Oxide stays open.
+const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
 /// How long a status bar message stays before it goes away.
 const NOTICE_DURATION: Duration = Duration::from_secs(5);
 
@@ -593,6 +617,7 @@ pub struct Oxide {
     pub move_redo: Vec<MoveStep>,
     /// Counter that orders every undo step (request edits and sidebar moves).
     pub history_seq: u64,
+    pub update: UpdateState,
     last_session: storage::Session,
 }
 
@@ -655,6 +680,7 @@ impl Oxide {
             move_undo: Vec::new(),
             move_redo: Vec::new(),
             history_seq: 0,
+            update: UpdateState::None,
             last_session: storage::Session::default(),
         };
         app.sync_saved();
@@ -663,7 +689,7 @@ impl Oxide {
         collapse_all(&mut app.tree.roots);
         app.restore_session();
         app.last_session = app.current_session();
-        (app, Task::none())
+        (app, Task::perform(updater::check(), Message::UpdateChecked))
     }
 
     // ───────────────────────── session ─────────────────────────
@@ -883,16 +909,16 @@ impl Oxide {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let events = event::listen_with(handle_event);
+        let mut subscriptions = vec![event::listen_with(handle_event)];
         // A clock only while a message is showing, to hide it after a while.
         if self.notice.is_some() {
-            Subscription::batch([
-                events,
-                iced::time::every(Duration::from_millis(500)).map(|_| Message::NoticeTick),
-            ])
-        } else {
-            events
+            subscriptions.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::NoticeTick));
         }
+        // Keep looking for updates until one is being installed.
+        if matches!(self.update, UpdateState::None | UpdateState::Available(_)) {
+            subscriptions.push(iced::time::every(UPDATE_INTERVAL).map(|_| Message::CheckForUpdate));
+        }
+        Subscription::batch(subscriptions)
     }
 
     /// Shows `notice` in the status bar; it goes away after [`NOTICE_DURATION`].
@@ -1532,6 +1558,64 @@ impl Oxide {
             Message::NoticeTick => {
                 if self.notice_at.elapsed() >= NOTICE_DURATION {
                     self.notice = None;
+                }
+            }
+
+            // ── Updates ──
+            Message::CheckForUpdate => {
+                return Task::perform(updater::check(), Message::UpdateChecked);
+            }
+            Message::UpdateChecked(result) => match result {
+                Ok(Some(release)) => {
+                    if matches!(self.update, UpdateState::None | UpdateState::Available(_)) {
+                        self.update = UpdateState::Available(release);
+                    }
+                }
+                Ok(None) => {}
+                // Offline or GitHub unreachable: try again later, without bothering anyone.
+                Err(e) => eprintln!("update check failed: {e}"),
+            },
+            Message::InstallUpdate => {
+                if let UpdateState::Available(release) = &self.update {
+                    if let Some(url) = release.download.clone() {
+                        self.update = UpdateState::Installing(release.version.clone());
+                        return Task::perform(updater::install(url), Message::UpdateInstalled);
+                    }
+                }
+            }
+            Message::UpdateInstalled(result) => {
+                let version = match &self.update {
+                    UpdateState::Installing(version) => version.clone(),
+                    _ => return Task::none(),
+                };
+                match result {
+                    Ok(()) => {
+                        self.show_notice(Notice {
+                            text: format!("Oxide {version} is installed. Restart to use it."),
+                            error: false,
+                        });
+                        self.update = UpdateState::Installed(version);
+                    }
+                    Err(e) => {
+                        self.show_notice(Notice { text: e, error: true });
+                        // Let the button offer it again.
+                        self.update = UpdateState::None;
+                        return Task::perform(updater::check(), Message::UpdateChecked);
+                    }
+                }
+            }
+            Message::RestartForUpdate => {
+                let unsaved = self.tree.requests().iter().any(|(id, _)| self.is_dirty(*id));
+                if unsaved {
+                    self.show_notice(Notice {
+                        text: "Save your changes before restarting.".into(),
+                        error: true,
+                    });
+                } else {
+                    match updater::relaunch() {
+                        Ok(()) => return iced::exit(),
+                        Err(e) => self.show_notice(Notice { text: e, error: true }),
+                    }
                 }
             }
             Message::ConfirmDelete => {
